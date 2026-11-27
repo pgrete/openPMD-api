@@ -1386,6 +1386,19 @@ if(openPMD_BUILD_TESTING)
         endforeach()
 
         # openpmd-pipe (python) test
+        if(openPMD_HAVE_ADIOS2)
+            add_test(NAME CLI.pipe.reduce.py
+                COMMAND ${Python_EXECUTABLE}
+                    ${openPMD_SOURCE_DIR}/test/python/pipe_reduce.py)
+            test_set_pythonpath(CLI.pipe.reduce.py)
+            if(openPMD_HAVE_MPI AND MPI4PY_RETURN EQUAL 0)
+                add_test(NAME MPI.CLI.pipe.reduce.py
+                    COMMAND ${MPIEXEC_EXECUTABLE} ${MPI_ALLOW_ROOT}
+                        ${MPIEXEC_NUMPROC_FLAG} 2 ${Python_EXECUTABLE}
+                        ${openPMD_SOURCE_DIR}/test/python/pipe_reduce.py --mpi)
+                test_set_pythonpath(MPI.CLI.pipe.reduce.py)
+            endif()
+        endif()
         if( NOT WIN32
             AND openPMD_HAVE_HDF5
             AND openPMD_HAVE_ADIOS2

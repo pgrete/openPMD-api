@@ -13,8 +13,27 @@ import argparse
 import os  # os.path.basename
 import re
 import sys  # sys.stderr.write
+from fnmatch import fnmatchcase
+from itertools import chain
+from math import prod
+
+import numpy as np
 
 from .. import openpmd_api_cxx as io
+
+
+def mesh_pattern(value):
+    parts = value.split("/")
+    if len(parts) > 2 or not all(parts):
+        raise argparse.ArgumentTypeError("expected MESH or MESH/COMPONENT")
+    return value
+
+
+def positive_int(value):
+    size = int(value)
+    if size <= 0:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return size
 
 
 def parse_args(program_name):
@@ -67,6 +86,28 @@ Examples:
     parser.add_argument(
         "--outconfig", type=str, default="{}", help="JSON config for the out file"
     )
+    parser.add_argument(
+        "--include",
+        action="append",
+        type=mesh_pattern,
+        default=[],
+        metavar="GLOB",
+        help="Keep meshes matching MESH or components matching MESH/COMPONENT. "
+        "Repeat to keep multiple patterns. Particle data is also copied.",
+    )
+    parser.add_argument(
+        "--float32",
+        action="store_true",
+        help="Convert float64 datasets to float32 (lossy).",
+    )
+    parser.add_argument(
+        "--batch-mib",
+        type=positive_int,
+        metavar="MIB",
+        help="Limit array buffers for each transfer batch per rank. "
+        "Defaults to 64 with --include or --float32. "
+        "BP5 output is flushed to disk between batches.",
+    )
     # MPI, default: Import mpi4py if available and openPMD is parallel,
     # but don't use if MPI size is 1 (this makes it easier to interact with
     # JSON, since that backend is unavailable in parallel)
@@ -115,6 +156,45 @@ class deferred_load:
         self.dynamicView = dynamicView
         self.offset = offset
         self.extent = extent
+
+
+def chunk_batches(chunks, max_elements):
+    """Group selections by size, subdividing chunks that exceed the budget."""
+    batch = []
+    elements = 0
+    for chunk in chunks:
+        origin = chunk.offset
+        extent = chunk.extent
+        if prod(extent) <= max_elements:
+            selections = [(origin, extent)]
+        else:
+            # Keep contiguous inner dimensions as large as the budget allows.
+            tile = [1] * len(extent)
+            available = max_elements
+            for dim in reversed(range(len(extent))):
+                tile[dim] = min(extent[dim], available)
+                available //= tile[dim]
+            counts = [(size - 1) // step + 1 for size, step in zip(extent, tile)]
+            selections = (
+                (
+                    [start + i * step for start, i, step in zip(origin, index, tile)],
+                    [
+                        min(step, size - i * step)
+                        for size, i, step in zip(extent, index, tile)
+                    ],
+                )
+                for index in np.ndindex(*counts)
+            )
+        for offset, size in selections:
+            count = prod(size)
+            if elements + count > max_elements:
+                yield batch
+                batch = []
+                elements = 0
+            batch.append((offset, size))
+            elements += count
+    if batch:
+        yield batch
 
 
 # Find below a couple of examples on how to define chunk distribution
@@ -297,13 +377,21 @@ class pipe:
     Represents the configuration of one "pipe" pass.
     """
 
-    def __init__(self, infile, outfile, inconfig, outconfig, comm):
+    def __init__(
+        self, infile, outfile, inconfig, outconfig, comm, include, float32, batch_mib
+    ):
         self.infile = infile
         self.outfile = outfile
         self.inconfig = inconfig
         self.outconfig = outconfig
         self.loads = []
         self.comm = comm
+        self.include = include
+        self.unmatched = set(include)
+        self.float32 = float32
+        if (include or float32) and batch_mib is None:
+            batch_mib = 64
+        self.batch_bytes = batch_mib * 1024**2 if batch_mib is not None else None
         if HAVE_MPI:
             hostinfo = io.HostInfo.MPI_PROCESSOR_NAME
             self.outranks = hostinfo.get_collective(self.comm)
@@ -336,9 +424,57 @@ class pipe:
         # In Linear read mode, global attributes are only present after calling
         # this method to access the first iteration
         inseries.parse_base()
+        if self.batch_bytes is not None and inseries.openPMD != outseries.openPMD:
+            outseries.set_openPMD(inseries.openPMD)
+        self.output_flush_config = (
+            '{"adios2":{"engine":{"preferred_flush_target":"disk"}}}'
+            if outseries.backend == "ADIOS2" and self.batch_bytes is not None
+            else "{}"
+        )
         self.__copy(inseries, outseries)
 
-    def __copy(self, src, dest, current_path="/data/"):
+    def __mesh_components(self, name, mesh):
+        selected = set()
+        for pattern in self.include:
+            mesh_glob, separator, component_glob = pattern.partition("/")
+            if not fnmatchcase(name, mesh_glob):
+                continue
+            if not separator:
+                selected.update(mesh)
+                self.unmatched.discard(pattern)
+            elif not mesh.scalar:
+                matches = {key for key in mesh if fnmatchcase(key, component_glob)}
+                if matches:
+                    selected.update(matches)
+                    self.unmatched.discard(pattern)
+        return selected
+
+    def __copy_batches(self, src, dest, chunks):
+        in_dtype, out_dtype = src.dtype, dest.dtype
+        bytes_per_element = in_dtype.itemsize
+        if in_dtype != out_dtype:
+            bytes_per_element += out_dtype.itemsize
+        batches = chunk_batches(chunks, self.batch_bytes // bytes_per_element)
+
+        while True:
+            batch = next(batches, [])
+            more = bool(batch)
+            if self.comm.size > 1:
+                more = self.comm.allreduce(more, op=MPI.LOR)
+            if not more:
+                break
+
+            # All ranks participate in every output flush, including idle ranks.
+            buffers = [src.load_chunk(offset, extent) for offset, extent in batch]
+            src.series_flush()
+            for index, (offset, extent) in enumerate(batch):
+                values = buffers[index].astype(out_dtype, copy=False)
+                dest.store_chunk(values, offset, extent)
+                del values
+            dest.series_flush(self.output_flush_config)
+            del buffers
+
+    def __copy(self, src, dest, current_path="/data/", components=None):
         """
         Worker method.
         Copies data from src to dest. May represent any point in the openPMD
@@ -361,8 +497,6 @@ class pipe:
             else [],
         }
         # filter the map for relevant openpmd object model types
-        from itertools import chain
-
         ignored_attributes = set(
             chain.from_iterable(
                 value
@@ -440,13 +574,22 @@ class pipe:
         elif isinstance(src, io.Record_Component) and (not is_container or src.scalar):
             shape = src.shape
             dtype = src.dtype
+            if self.float32 and dtype == np.float64:
+                dtype = np.dtype(np.float32)
             dest.reset_dataset(io.Dataset(dtype, shape))
             if src.empty:
                 # empty record component automatically created by
                 # dest.reset_dataset()
                 pass
             elif src.constant:
-                dest.make_constant(src.get_attribute("value"))
+                value = src.get_attribute("value")
+                if (
+                    self.batch_bytes is not None
+                    and dtype.kind in "iufc"
+                    and not isinstance(value, str)
+                ):
+                    value = dtype.type(value)
+                dest.make_constant(value)
             else:
                 chunk_table = src.available_chunks()
                 # todo buffer the strategy
@@ -458,9 +601,12 @@ class pipe:
                     self.comm.rank,
                     self.comm.size,
                 )
-                for chunk in (
-                    my_chunks[self.comm.rank] if self.comm.rank in my_chunks else []
-                ):
+                rank = self.comm.rank
+                chunks = my_chunks[rank] if rank in my_chunks else []
+                if self.batch_bytes is not None:
+                    self.__copy_batches(src, dest, chunks)
+                    return
+                for chunk in chunks:
                     if debug:
                         end = chunk.offset.copy()
                         for i in range(len(end)):
@@ -481,9 +627,16 @@ class pipe:
         elif isinstance(src, io.Iteration):
             self.__copy(src.meshes, dest.meshes, current_path + "meshes/")
             self.__copy(src.particles, dest.particles, current_path + "particles/")
+        elif isinstance(src, io.Mesh_Container) and self.include:
+            for name in src:
+                mesh = src[name]
+                selected = self.__mesh_components(name, mesh)
+                if selected:
+                    self.__copy(mesh, dest[name], current_path + name + "/", selected)
         elif is_container:
             for key in src:
-                self.__copy(src[key], dest[key], current_path + key + "/")
+                if components is None or key in components:
+                    self.__copy(src[key], dest[key], current_path + key + "/")
             if isinstance(src, io.ParticleSpecies):
                 self.__copy(src.particle_patches, dest.particle_patches)
         else:
@@ -499,10 +652,21 @@ def main():
     else:
         communicator = FallbackMPICommunicator()
     run_pipe = pipe(
-        args.infile, args.outfile, args.inconfig, args.outconfig, communicator
+        args.infile,
+        args.outfile,
+        args.inconfig,
+        args.outconfig,
+        communicator,
+        args.include,
+        args.float32,
+        args.batch_mib,
     )
 
     run_pipe.run()
+    if run_pipe.unmatched:
+        sys.exit(
+            "No meshes or components matched: " + ", ".join(sorted(run_pipe.unmatched))
+        )
 
 
 if __name__ == "__main__":

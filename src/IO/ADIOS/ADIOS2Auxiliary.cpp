@@ -170,7 +170,7 @@ Extent AttributeInfo::call(
             throw std::runtime_error(
                 "[ADIOS2] Internal error: Attribute not present.");
         }
-        return {attribute.Data().size()};
+        return attribute.IsValue() ? Extent{} : Extent{attribute.Data().size()};
     }
     case VariableOrAttribute::Variable: {
         auto variable = IO.InquireVariable<T>(attributeName);
@@ -234,9 +234,12 @@ Datatype attributeInfo(
         switch (voa)
         {
         case VariableOrAttribute::Attribute: {
+            if (shape.empty())
+            {
+                return basicType;
+            }
             auto size = shape[0];
-            Datatype openPmdType = size == 1 ? basicType
-                : size == 7 && basicType == Datatype::DOUBLE
+            Datatype openPmdType = size == 7 && basicType == Datatype::DOUBLE
                 ? Datatype::ARR_DBL_7
                 : toVectorType(basicType);
             return openPmdType;

@@ -43,7 +43,7 @@ This concept becomes useful through the openPMD-api's ability to use different b
 
 .. note::
 
-    ``openpmd-pipe`` is (currently) optimized for streaming workflows in order to minimize the number of back-and-forth communications between writer and reader.
+    By default, ``openpmd-pipe`` is optimized for streaming workflows in order to minimize the number of back-and-forth communications between writer and reader.
     All data load operations are issued in a single ``flush()`` per iteration.
     Data is loaded directly loaded into backend-provided buffers of the writer (if supported by the writer), where again only one ``flush()`` per iteration is used to put data to disk again.
     This means that the peak memory usage will be roughly equivalent to the data size of each single iteration.
@@ -58,11 +58,39 @@ If left unspecified, MPI will be used automatically if the MPI size is greater t
 
     Required parameters are ``--infile`` and ``--outfile``. Otherwise also refer to the output of ``--openpmd-pipe --help``.
 
-When using MPI, each dataset will be sliced into roughly equally-sized hyperslabs along the dimension with highest item count for load distribution across worker ranks.
-
-If you are interested in further chunk distribution strategies (e.g. node-aware distribution, chunking-aware distribution) that are used/tested on development branches, feel free to contact us, e.g. on GitHub.
+When using MPI, the tool distributes data chunks from each dataset across worker ranks.
+Use the ``OPENPMD_CHUNK_DISTRIBUTION`` environment variable to select a strategy.
+For example, ``roundrobin`` assigns whole input chunks to ranks in turn, while ``slicedataset`` assigns each rank the stored data in its own slice of the dataset.
 
 The remainder of this page discusses a select number of use cases and examples for the ``openpmd-pipe`` tool.
+
+Selecting mesh fields and reducing precision
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Use ``--include`` to keep mesh records or their individual components.
+Patterns are case-sensitive shell globs relative to the mesh container.
+A pattern such as ``cons_lvl*`` keeps whole meshes, including scalar meshes.
+A pattern such as ``cons_lvl*/density`` keeps only the matching components of those meshes.
+Quote patterns to prevent the shell from expanding them, and repeat ``--include`` to keep more fields.
+An include pattern must match at least once across the input series.
+Particle data is copied as usual.
+
+``--float32`` converts float64 datasets to float32 and reduces their precision.
+Attribute values and types are copied independently of dataset precision.
+``--include`` and ``--float32`` both enable batching with a default budget of 64 MiB per rank.
+``--batch-mib`` changes the budget or enables batching on its own.
+The budget covers input and converted array buffers, while the I/O backend may allocate additional memory.
+With BP5 output, each batch is flushed to disk within the iteration.
+Sparse datasets keep their global shape and coverage.
+
+For example, with an MPI-enabled build and ``mpi4py``:
+
+.. code-block:: bash
+
+   OPENPMD_CHUNK_DISTRIBUTION=roundrobin mpiexec -n 4 openpmd-pipe --mpi \
+       --infile simData_%05T.bp --outfile reduced_%05T.bp5 \
+       --include 'cons_lvl*/density' --include 'cons_lvl*/momentum_density_*' \
+       --float32 --batch-mib 64
 
 
 Conversion between backends
