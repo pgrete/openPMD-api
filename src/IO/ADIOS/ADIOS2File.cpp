@@ -31,8 +31,14 @@
 #include "openPMD/auxiliary/Memory_internal.hpp"
 #include "openPMD/auxiliary/StringManip.hpp"
 
+#include <cmath>
 #include <cstdint>
+#include <iomanip>
+#include <limits>
+#include <locale>
+#include <numeric>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 
 #if openPMD_USE_VERIFY
@@ -90,6 +96,68 @@ template <class>
 inline constexpr bool always_false_v = false;
 
 template <typename T>
+void ADIOS2File::putDataset(
+    adios2::Engine &engine,
+    adios2::Variable<T> &var,
+    T const *data,
+    Extent const &extent,
+    std::string const &name)
+{
+    if constexpr (std::is_same_v<T, float> || std::is_same_v<T, double>)
+    {
+        auto bound = m_blockRelativeErrors.find(name);
+        if (bound != m_blockRelativeErrors.end())
+        {
+            auto count = std::accumulate(
+                extent.begin(), extent.end(), size_t{1}, std::multiplies<>{});
+            double minimum = std::numeric_limits<double>::infinity();
+            for (size_t i = 0; i < count; ++i)
+            {
+                double magnitude = std::abs(static_cast<double>(data[i]));
+                if (!std::isfinite(magnitude) || magnitude == 0.0)
+                {
+                    minimum = 0.0;
+                    break;
+                }
+                minimum = std::min(minimum, magnitude);
+            }
+            // The smallest magnitude makes the absolute bound sufficient for
+            // every finite nonzero cell in the submitted block. Reserve half
+            // the error budget for rounding, including any upstream cast.
+            double tolerance = (bound->second / 2.0) * minimum;
+            auto op = var.Operations().front();
+            if (std::isfinite(tolerance) &&
+                tolerance >= std::numeric_limits<T>::min())
+            {
+                std::ostringstream value;
+                value.imbue(std::locale::classic());
+                value << std::setprecision(
+                             std::numeric_limits<double>::max_digits10)
+                      << tolerance;
+                op.SetParameter("tolerance", value.str());
+                // Restore MGARD's default cutoff after any raw-block fallback.
+                op.SetParameter("threshold", "100000");
+            }
+            else
+            {
+                // Preserve zeros, nonfinite values, and blocks whose tolerance
+                // is below the smallest positive normal value of the dtype.
+                // BP5 keeps the operator attached across all writes to this
+                // variable. Raising the threshold makes MGARD store this block
+                // raw with its usual format marker.
+                op.SetParameter("tolerance", "1");
+                op.SetParameter(
+                    "threshold", std::to_string(count * sizeof(T) + 1));
+            }
+            // Finish this block before changing the variable's operator again.
+            engine.Put(var, data, adios2::Mode::Sync);
+            return;
+        }
+    }
+    engine.Put(var, data);
+}
+
+template <typename T>
 void WriteDataset::call(ADIOS2File &ba, detail::BufferedPut &bp)
 {
     VERIFY_ALWAYS(
@@ -113,7 +181,7 @@ void WriteDataset::call(ADIOS2File &ba, detail::BufferedPut &bp)
                     std::nullopt,
                     ba.variables());
 
-                engine.Put(var, ptr);
+                ba.putDataset(engine, var, ptr, bp.param.extent, bp.name);
             }
             else if constexpr (
                 std::is_same_v<
@@ -176,7 +244,7 @@ struct RunUniquePtrPut
             bufferedPut.name,
             std::nullopt,
             ba.variables());
-        engine.Put(var, ptr);
+        ba.putDataset(engine, var, ptr, bufferedPut.extent, bufferedPut.name);
     }
 
     static constexpr char const *errorMsg = "RunUniquePtrPut";

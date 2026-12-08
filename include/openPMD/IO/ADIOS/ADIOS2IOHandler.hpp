@@ -313,6 +313,8 @@ private:
     {
         adios2::Operator op;
         adios2::Params params;
+        // The openPMD writer translates this fraction into a MGARD tolerance.
+        std::optional<double> blockRelativeError;
     };
 
     std::vector<ParameterizedOperator> defaultOperators;

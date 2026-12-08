@@ -357,6 +357,7 @@ ADIOS2IOHandlerImpl::getOperators(json::TracingJSON cfg)
         -> std::optional<ParameterizedOperator> {
         std::string const &type = *json_accessor(op["type"]);
         adios2::Params adiosParams;
+        std::optional<double> blockRelativeError;
         if (json_accessor(op)->contains("parameters"))
         {
             nlohmann::json const &params = *json_accessor(op["parameters"]);
@@ -378,6 +379,39 @@ ADIOS2IOHandlerImpl::getOperators(json::TracingJSON cfg)
                 }
             }
         }
+        // A BP5 operator can opt into a per-cell relative error limit with
+        // {"type": "mgard", "block_relative_error": 0.001} for a 0.1% limit.
+        // This openPMD option is a sibling of the ADIOS2 operator parameters.
+        if (json_accessor(op)->contains("block_relative_error"))
+        {
+            nlohmann::json const &value =
+                *json_accessor(op["block_relative_error"]);
+            auto schemaError = [](char const *message) {
+                return error::BackendConfigSchema(
+                    {"adios2", "dataset", "operators", "block_relative_error"},
+                    message);
+            };
+            if (type != "mgard" || realEngineType() != "bp5")
+            {
+                throw schemaError(
+                    "Requires the MGARD operator and BP5 engine.");
+            }
+#if ADIOS2_VERSION_MAJOR < 2 ||                                                \
+    (ADIOS2_VERSION_MAJOR == 2 &&                                              \
+     (ADIOS2_VERSION_MINOR < 12 ||                                             \
+      (ADIOS2_VERSION_MINOR == 12 && ADIOS2_VERSION_PATCH < 1)))
+            throw schemaError("Requires ADIOS2 2.12.1 or later.");
+#endif
+            if (!value.is_number() || !(value > 0.0 && value < 1.0))
+            {
+                throw schemaError("Must be a number between 0 and 1.");
+            }
+            blockRelativeError = value.get<double>();
+            // MGARD's absolute max-norm mode bounds every cell's absolute
+            // error. The writer sets the absolute tolerance for each block.
+            adiosParams["mode"] = "ABS";
+            adiosParams["s"] = "inf";
+        }
         std::optional<adios2::Operator> adiosOperator =
             getCompressionOperator(type);
         if (!adiosOperator.has_value())
@@ -387,7 +421,7 @@ ADIOS2IOHandlerImpl::getOperators(json::TracingJSON cfg)
         else
         {
             return ParameterizedOperator{
-                *adiosOperator, std::move(adiosParams)};
+                *adiosOperator, std::move(adiosParams), blockRelativeError};
         }
     };
 
@@ -930,6 +964,20 @@ void ADIOS2IOHandlerImpl::createDataset(
 
         auto &fileData = getFileData(*file, IfFileNotOpen::ThrowError);
 
+        auto blockRelativeError = operators.size() == 1
+            ? operators.front().blockRelativeError
+            : std::nullopt;
+        // Apply this pointwise policy to real floating-point arrays within
+        // MGARD's supported dimensionality. Other datasets are written raw.
+        if (blockRelativeError &&
+            (!(parameters.dtype == Datatype::FLOAT ||
+               parameters.dtype == Datatype::DOUBLE) ||
+             shape.empty() || shape.size() > 5))
+        {
+            operators.clear();
+            blockRelativeError.reset();
+        }
+
 #define HAS_BP5_BLOSC2_BUG                                                     \
     (ADIOS2_VERSION_MAJOR * 100 + ADIOS2_VERSION_MINOR == 209 &&               \
      ADIOS2_VERSION_PATCH <= 1)
@@ -967,6 +1015,10 @@ https://github.com/ornladios/ADIOS2/issues/3504.
 
         switchAdios2VariableType<detail::VariableDefiner>(
             parameters.dtype, fileData.m_IO, varName, operators, shape);
+        if (blockRelativeError)
+        {
+            fileData.m_blockRelativeErrors.emplace(varName, *blockRelativeError);
+        }
         writable->written = true;
         m_dirty.emplace(writable->fileState);
     }
@@ -1430,6 +1482,13 @@ void ADIOS2IOHandlerImpl::getBufferView(
     }
 
     std::string name = nameOfVariable(writable);
+    if (ba.m_blockRelativeErrors.count(name) != 0)
+    {
+        // A backend span calls Put before the caller fills the buffer. This
+        // policy needs the populated buffer to choose the tolerance first.
+        parameters.out->backendManagedBuffer = false;
+        return;
+    }
     switch (m_useSpanBasedPutByDefault)
     {
     case UseSpan::No:
@@ -2576,10 +2635,12 @@ namespace detail
                 var, varName, *stepSelection, file_steps, av);
         }
 
-        // Operators in reading needed e.g. for setting decompression threads
+        // Read-time operators can set decompression parameters such as thread
+        // count. The block-relative option only chooses the write tolerance.
+        // A compatible MGARD decoder can read the resulting BP5 blocks as usual.
         for (auto const &operation : operators)
         {
-            if (operation.op)
+            if (operation.op && !operation.blockRelativeError)
             {
                 var.AddOperation(operation.op, operation.params);
             }

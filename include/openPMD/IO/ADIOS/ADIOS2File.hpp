@@ -38,6 +38,7 @@
 
 #include <functional>
 #include <string>
+#include <unordered_map>
 
 namespace openPMD
 {
@@ -149,6 +150,14 @@ class ADIOS2File
     using UseGroupTable = adios_defs::UseGroupTable;
     using FlushTarget = adios_defs::FlushTarget;
 
+    template <typename T>
+    void putDataset(
+        adios2::Engine &,
+        adios2::Variable<T> &,
+        T const *,
+        Extent const &,
+        std::string const &);
+
 public:
     ADIOS2File(ADIOS2File const &) = delete;
 
@@ -181,6 +190,8 @@ public:
     std::string m_IOName;
     adios2::ADIOS &m_ADIOS;
     adios2::IO m_IO;
+    // Per-cell error fractions for variables with block-adaptive MGARD writes.
+    std::unordered_map<std::string, double> m_blockRelativeErrors;
     /**
      * The default queue for deferred actions.
      * Drained upon ADIOS2File::flush().
